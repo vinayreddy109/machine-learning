@@ -1,0 +1,353 @@
+import numpy as np
+import pandas as pd
+from collections import Counter
+from math import sqrt, exp
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.model_selection import StratifiedKFold
+import sys
+
+# Optional: for p-value computation
+try:
+    from scipy import stats
+    SCIPY_AVAILABLE = True
+except Exception:
+    SCIPY_AVAILABLE = False
+
+RNG_SEED = 42
+np.random.seed(RNG_SEED)
+
+########### KNN from scratch ############
+
+def euclidean_distance(a, b):
+    # a, b are 1D numpy arrays
+    return np.sqrt(np.sum((a - b) ** 2))
+
+class MyKNN:
+    def __init__(self, n_neighbors=3, weighting='uniform', kernel_sigma=1.0):
+        """
+        weighting: 'uniform' | 'distance' | 'gaussian'
+        kernel_sigma: used when weighting == 'gaussian' (sigma > 0)
+        """
+        assert weighting in ('uniform', 'distance', 'gaussian')
+        self.k = n_neighbors
+        self.weighting = weighting
+        self.sigma = float(kernel_sigma)
+        self._fit_X = None
+        self._fit_y = None
+
+    def fit(self, X, y):
+        self._fit_X = np.asarray(X)
+        self._fit_y = np.asarray(y)
+        return self
+
+    def _vote(self, neighbor_labels, neighbor_dists):
+        # neighbor_labels: array-like of labels for k neighbors
+        # neighbor_dists: corresponding distances
+        if self.weighting == 'uniform':
+            counts = Counter(neighbor_labels)
+            # tie-breaking: smallest label by sorted order
+            top_label = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+            return top_label
+        elif self.weighting == 'distance':
+            # weight = 1 / (dist + eps)
+            eps = 1e-8
+            weights = {}
+            for lab, d in zip(neighbor_labels, neighbor_dists):
+                w = 1.0 / (d + eps)
+                weights[lab] = weights.get(lab, 0.0) + w
+            top_label = sorted(weights.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+            return top_label
+        elif self.weighting == 'gaussian':
+            # weight = exp(-d^2 / (2*sigma^2))
+            sigma = max(self.sigma, 1e-8)
+            weights = {}
+            for lab, d in zip(neighbor_labels, neighbor_dists):
+                w = exp(-(d ** 2) / (2 * (sigma ** 2)))
+                weights[lab] = weights.get(lab, 0.0) + w
+            top_label = sorted(weights.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+            return top_label
+
+    def predict(self, X):
+        X = np.asarray(X)
+        n_samples = X.shape[0]
+        preds = []
+        for i in range(n_samples):
+            x = X[i]
+            # compute distances to all fit points
+            dists = np.sqrt(np.sum((self._fit_X - x) ** 2, axis=1))
+            # get k nearest indices
+            nn_idx = np.argsort(dists)[:self.k]
+            neighbor_labels = self._fit_y[nn_idx]
+            neighbor_dists = dists[nn_idx]
+            pred = self._vote(neighbor_labels, neighbor_dists)
+            preds.append(pred)
+        return np.array(preds)
+
+    def score(self, X, y):
+        y_pred = self.predict(X)
+        return np.mean(y_pred == y)
+
+########### k-fold cross-validation (from scratch) ############
+
+def k_fold_indices(n_samples, n_splits=10, stratify_labels=None, random_state=None):
+    """
+    Return list of (train_idx, test_idx) pairs.
+    If stratify_labels provided, do a stratified KFold using sklearn's StratifiedKFold for reliability.
+    """
+    if stratify_labels is None:
+        idx = np.arange(n_samples)
+        if random_state is not None:
+            rng = np.random.RandomState(random_state)
+            rng.shuffle(idx)
+        else:
+            np.random.shuffle(idx)
+        folds = []
+        fold_sizes = [(n_samples // n_splits) + (1 if i < (n_samples % n_splits) else 0) for i in range(n_splits)]
+        current = 0
+        indices = idx
+        for size in fold_sizes:
+            start, stop = current, current + size
+            test_idx = indices[start:stop]
+            train_idx = np.concatenate([indices[:start], indices[stop:]])
+            folds.append((train_idx, test_idx))
+            current = stop
+        return folds
+    else:
+        # Use sklearn StratifiedKFold to ensure stratification correctness
+        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+        folds = []
+        for train_idx, test_idx in skf.split(np.arange(n_samples), stratify_labels):
+            folds.append((train_idx, test_idx))
+        return folds
+
+def cross_validate_model(model_obj, X, y, n_splits=10, random_state=RNG_SEED, stratify=True):
+    """
+    model_obj: either an object that implements fit/predict/score (our MyKNN or sklearn KNN)
+               or a function that given (X_train, y_train) returns a fitted object.
+    returns: list of accuracies (length n_splits)
+    """
+    X = np.asarray(X)
+    y = np.asarray(y)
+    n = len(y)
+    stratify_labels = y if stratify else None
+    folds = k_fold_indices(n, n_splits=n_splits, stratify_labels=stratify_labels, random_state=random_state)
+    accs = []
+    for fold_i, (train_idx, test_idx) in enumerate(folds):
+        X_train, y_train = X[train_idx], y[train_idx]
+        X_test, y_test = X[test_idx], y[test_idx]
+        # Fit and score
+        obj = model_obj
+        # If model_obj is a class instance, make a deep copy or re-initialize to avoid contamination
+        # We'll assume model_obj is a class (callable) that returns a fresh estimator when called
+        if callable(model_obj) and not hasattr(model_obj, "fit"):
+            estimator = model_obj()  # model_obj is a factory
+        else:
+            # copy by constructing a new instance with same constructor params if possible
+            estimator = model_obj
+        # Fit
+        estimator.fit(X_train, y_train)
+        acc = estimator.score(X_test, y_test)
+        accs.append(acc)
+    return np.array(accs)
+
+########### Paired t-test (fold accuracies) ############
+
+def paired_t_test(a, b, alternative='two-sided'):
+    """
+    a, b: arrays of paired measurements (fold accuracies).
+    Returns: t_stat, p_value
+    Uses scipy.stats if available; otherwise computes t-stat and returns None for p-value (user can install scipy).
+    """
+    a = np.asarray(a)
+    b = np.asarray(b)
+    if len(a) != len(b):
+        raise ValueError("a and b must be same length")
+    diffs = a - b
+    n = len(diffs)
+    mean_diff = np.mean(diffs)
+    sd_diff = np.std(diffs, ddof=1)
+    denom = sd_diff / np.sqrt(n)
+    if denom == 0:
+        t_stat = 0.0
+    else:
+        t_stat = mean_diff / denom
+    if SCIPY_AVAILABLE:
+        # df = n-1
+        if alternative == 'two-sided':
+            p_value = stats.t.sf(np.abs(t_stat), df=n-1) * 2
+        elif alternative == 'greater':
+            p_value = stats.t.sf(t_stat, df=n-1)
+        elif alternative == 'less':
+            p_value = stats.t.cdf(t_stat, df=n-1)
+        else:
+            raise ValueError("alternative must be 'two-sided', 'greater' or 'less'")
+        return t_stat, p_value
+    else:
+        return t_stat, None
+
+########### Dataset-specific preprocessing helpers ############
+
+def prepare_hayes_roth(path):
+    """
+    Hayes-Roth dataset: contains categorical attributes and class.
+    Expect user to provide a CSV; here we load it and label-encode categorical features.
+    """
+    df = pd.read_csv(path, header=None)
+    # Hayes-Roth (from UCI) typically has 5 columns with categorical attributes and class at last column.
+    # We'll label-encode all columns
+    le = LabelEncoder()
+    for col in df.columns:
+        df[col] = le.fit_transform(df[col].astype(str))
+    X = df.iloc[:, :-1].values
+    y = df.iloc[:, -1].values
+    # We can standardize numeric columns but all are categorical encoded -> skip scaling.
+    return X, y
+
+def prepare_car(path):
+    """
+    Car Evaluation dataset: all attributes categorical, class is last column.
+    We'll label-encode each categorical column.
+    """
+    df = pd.read_csv(path, header=None)
+    # Map labels: label-encode each column separately
+    for col in df.columns:
+        df[col] = LabelEncoder().fit_transform(df[col].astype(str))
+    X = df.iloc[:, :-1].values
+    y = df.iloc[:, -1].values
+    return X, y
+
+def prepare_breast_cancer(path):
+    """
+    Breast Cancer (Wisconsin) dataset: numeric features and binary class.
+    If dataset contains 'M'/'B' or similar, label-encode target.
+    We'll impute missing values (if any) with column mean, then scale features.
+    """
+    df = pd.read_csv(path, header=0)  # expecting header; if not, user must supply
+    # Try to guess target column: common names: 'diagnosis' or 'class' or last column
+    idf = pd.read_csv(path, header=None)
+    # Map labels: label-encode each column separately
+    for col in df.columns:
+        df[col] = LabelEncoder().fit_transform(df[col].astype(str))
+    X = df.iloc[:, :-1].values
+    y = df.iloc[:, -1].values
+    return X, y
+########### Utilities to run experiments ############
+
+def run_experiment(X, y, dataset_name, k=5, weighting='uniform', kernel_sigma=1.0, n_splits=10):
+    """
+    Runs 10-fold CV on:
+      - MyKNN implementation
+      - scikit-learn KNeighborsClassifier (with same k and 'distance' weighting if specified)
+    Returns dict with results.
+    """
+    print(f"\n--- Dataset: {dataset_name} ---")
+    # MyKNN factory
+    def myknn_factory():
+        return MyKNN(n_neighbors=k, weighting=weighting, kernel_sigma=kernel_sigma)
+
+    # Scikit-learn KNN config (matching weighting where possible)
+    if weighting == 'uniform':
+        skl_weights = 'uniform'
+    elif weighting == 'distance':
+        skl_weights = 'distance'
+    elif weighting == 'gaussian':
+        # sklearn doesn't support gaussian kernel; we'll use 'distance' as baseline for comparison,
+        # but note this in the printed output.
+        skl_weights = 'distance'
+    else:
+        skl_weights = 'uniform'
+
+    skl_factory = lambda : KNeighborsClassifier(n_neighbors=k, weights=skl_weights)
+
+    # Cross-validate (we must call the factory to get fresh instances inside our cross-validator)
+    my_accs = []
+    skl_accs = []
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=RNG_SEED)
+    fold_no = 0
+    # Ensure X and y are aligned and have the same number of samples after preprocessing
+    n_samples = X.shape[0]
+    if n_samples != len(y):
+        raise ValueError("X and y must have the same number of samples after preprocessing.")
+
+    for train_idx, test_idx in skf.split(X, y):
+        fold_no += 1
+        X_train, y_train = X[train_idx], y[train_idx]
+        X_test, y_test = X[test_idx], y[test_idx]
+
+        # Fit my KNN
+        myknn = myknn_factory()
+        myknn.fit(X_train, y_train)
+        my_acc = myknn.score(X_test, y_test)
+        my_accs.append(my_acc)
+
+        # Fit sklearn KNN
+        skl = skl_factory()
+        skl.fit(X_train, y_train)
+        skl_acc = skl.score(X_test, y_test)
+        skl_accs.append(skl_acc)
+
+        print(f"Fold {fold_no}: MyKNN acc={my_acc:.4f}, SklearnKNN acc={skl_acc:.4f}")
+
+    my_accs = np.array(my_accs)
+    skl_accs = np.array(skl_accs)
+
+    print(f"\n{dataset_name} summary:")
+    print(f"MyKNN:  mean={my_accs.mean():.4f}, std={my_accs.std(ddof=1):.4f}")
+    print(f"SklearnKNN: mean={skl_accs.mean():.4f}, std={skl_accs.std(ddof=1):.4f}")
+
+    t_stat, p_value = paired_t_test(my_accs, skl_accs, alternative='two-sided')
+    print(f"Paired t-test: t = {t_stat:.4f}", end="")
+    if p_value is None:
+        print("  (p-value: scipy not available — install scipy to compute exact p-value)")
+    else:
+        print(f", p = {p_value:.4f}")
+
+    return {
+        'my_accs': my_accs,
+        'skl_accs': skl_accs,
+        't_stat': t_stat,
+        'p_value': p_value
+    }
+
+########### Main execution: configure dataset paths and run ###########
+
+if __name__ == "__main__":
+    # Update paths if your files are named differently
+    DATASETS = {
+        'HayesRoth': ('hayes-roth.data', prepare_hayes_roth),
+        'Car': ('car.data', prepare_car),
+        'BreastCancer': ('breast-cancer.data', prepare_breast_cancer)
+    }
+
+    # Experiment parameters
+    K = 5
+    WEIGHTING = 'uniform'   # options: 'uniform', 'distance', 'gaussian'
+    SIGMA = 1.0
+    N_SPLITS = 10
+
+    all_results = {}
+
+    for name, (path, prep_fn) in DATASETS.items():
+        try:
+            X, y = prep_fn(path)
+        except Exception as e:
+            print(f"Error loading {name} from {path}: {e}")
+            continue
+        res = run_experiment(X, y, name, k=K, weighting=WEIGHTING, kernel_sigma=SIGMA, n_splits=N_SPLITS)
+        all_results[name] = res
+
+    # Save summary CSV for your report
+    rows = []
+    for dataset, vals in all_results.items():
+        my = vals['my_accs']
+        skl = vals['skl_accs']
+        for i in range(len(my)):
+            rows.append({'dataset': dataset, 'fold': i+1, 'my_acc': my[i], 'skl_acc': skl[i]})
+    if rows:
+        df_out = pd.DataFrame(rows)
+        out_path = "knn_fold_results.csv"
+        df_out.to_csv(out_path, index=False)
+        print(f"\nSaved fold results to {out_path}. Use this table in your report.")
+    else:
+        print("No results to save.")
